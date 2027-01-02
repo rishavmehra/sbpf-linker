@@ -219,6 +219,86 @@ fn ignored_for_arch(path: &Path, arch_arg: &str) -> io::Result<bool> {
 }
 
 #[test]
+fn emit_formats() -> io::Result<()> {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("emit-{}", std::process::id()));
+    fs::create_dir_all(&dir)?;
+    let input = dir.join("program.ll");
+    fs::write(
+        &input,
+        r#"target triple = "bpfel-unknown-none"
+define i64 @entrypoint(ptr %input) { ret i64 7 }
+define i64 @unused() { ret i64 42 }
+"#,
+    )?;
+
+    let lib_dir = rustc_lib_dir();
+    let run = |arch: &str, mode: &str, input: &Path, output: &Path| {
+        Command::new(env!("CARGO_BIN_EXE_sbpf-linker"))
+            .args([
+                "--deploy=false",
+                "--export=entrypoint,unused",
+                "--llvm-args=-bpf-stack-size=4096",
+            ])
+            .env("LD_LIBRARY_PATH", &lib_dir)
+            .arg(format!("--arch={arch}"))
+            .arg(format!("--emit={mode}"))
+            .arg(input)
+            .arg("-o")
+            .arg(output)
+            .output()
+    };
+    for arch in ["v0", "v3"] {
+        for mode in ["asm", "llvm-ir", "llvm-bc", "obj"] {
+            let output = dir.join(format!("{arch}-{mode}.out"));
+            let elf = output.with_extension("so");
+            fs::write(&elf, b"keep")?;
+            let result = run(arch, mode, &input, &output)?;
+            assert!(
+                result.status.success(),
+                "--arch={arch} --emit={mode}: {}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+            match mode {
+                "asm" => {
+                    // Only the entrypoint survives sBPF dead code elimination.
+                    let asm = fs::read_to_string(&output)?;
+                    assert_eq!(
+                        asm,
+                        ".globl entrypoint\n\nentrypoint:\n  mov64 r0, 0x7\n  exit\n"
+                    );
+                }
+                "llvm-ir" => {
+                    let ir = fs::read_to_string(&output)?;
+                    assert!(
+                        ir.contains("@entrypoint") && ir.contains("ret i64 7")
+                    );
+                }
+                "llvm-bc" => {
+                    assert!(fs::read(&output)?.starts_with(b"BC\xc0\xde"))
+                }
+                "obj" => {
+                    assert!(fs::read(&output)?.starts_with(b"\x7fELF"));
+                    assert!(fs::read(elf)?.starts_with(b"\x7fELF"));
+                    continue;
+                }
+                _ => unreachable!(),
+            }
+            assert_eq!(fs::read(elf)?, b"keep");
+        }
+    }
+
+    fs::write(&input, "target triple = \"bpfel-unknown-none\"\n")?;
+    let output = dir.join("empty.s");
+    let result = run("v3", "asm", &input, &output)?;
+    assert!(!result.status.success());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("entrypoint"));
+    assert!(!output.exists());
+
+    fs::remove_dir_all(dir)
+}
+
+#[test]
 fn compile_test() {
     // Assembly fixtures live in `tests/assembly`. Each file is a tiny Rust
     // crate with compiletest directives at the top and inline `CHECK:` lines

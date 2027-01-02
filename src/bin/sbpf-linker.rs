@@ -18,6 +18,7 @@ use tracing::{Level, info};
 use tracing_subscriber::{EnvFilter, fmt::MakeWriter, prelude::*};
 use tracing_tree::HierarchicalLayer;
 
+use sbpf_disassembler::{errors::DisassemblerError, program::Program};
 use sbpf_linker::{
     OptimizationConfig, ProgramOptions, SbpfArch, SbpfLinkerError,
     link_program,
@@ -305,6 +306,7 @@ struct CommandLine {
     output: PathBuf,
 
     /// Output type. Can be one of `llvm-bc`, `asm`, `llvm-ir`, `obj`
+    /// `asm` emits the disassembly of the linked sBPF program.
     #[clap(long, default_value = "obj")]
     emit: Vec<CliOutputType>,
 
@@ -605,15 +607,17 @@ fn main() -> anyhow::Result<()> {
     let prepared = prepare_linker_inputs(&inputs)?;
     let inputs = prepared.iter().map(PreparedInput::as_linker_input);
 
-    linker.link_to_file(inputs, &output, output_type, export_symbols)?;
+    let check_diagnostics = || {
+        if fatal_errors && linker.has_errors() {
+            anyhow::bail!("LLVM issued diagnostic with error severity");
+        }
+        Ok(())
+    };
+    let emit_file = |inputs, export_symbols| {
+        linker.link_to_file(inputs, &output, output_type, export_symbols)?;
+        check_diagnostics()
+    };
 
-    if fatal_errors && linker.has_errors() {
-        return Err(anyhow::anyhow!(
-            "LLVM issued diagnostic with error severity"
-        ));
-    }
-
-    let program = fs::read(&output)?;
     let sbpf_optimization = if sbpf_optimize {
         match dump_cfg_dir {
             Some(dir) => OptimizationConfig::enabled().with_cfg_dump_dir(dir),
@@ -622,14 +626,55 @@ fn main() -> anyhow::Result<()> {
     } else {
         OptimizationConfig::disabled()
     };
-    let bytecode = link_program(
-        &program,
-        ProgramOptions::new(sbpf_optimization, arch.0, stack_frame_size),
-    )
-    .map_err(|errors| {
-        anyhow::anyhow!("{}", SbpfLinkerError::format_errors(&errors))
-    })?;
+    let link_sbpf = |object: &[u8]| {
+        link_program(
+            object,
+            ProgramOptions::new(sbpf_optimization, arch.0, stack_frame_size),
+        )
+        .map_err(|errors| {
+            anyhow::anyhow!("{}", SbpfLinkerError::format_errors(&errors))
+        })
+    };
 
+    match output_type {
+        OutputType::LlvmAssembly | OutputType::Bitcode => {
+            return emit_file(inputs, export_symbols);
+        }
+        OutputType::Assembly => {
+            let object = linker.link_to_buffer(
+                inputs,
+                OutputType::Object,
+                export_symbols,
+            )?;
+            check_diagnostics()?;
+            let bytecode = link_sbpf(&object)?;
+            let disassembly_error = |errors: Vec<DisassemblerError>| {
+                let messages =
+                    errors.iter().map(ToString::to_string).collect::<Vec<_>>();
+                anyhow::anyhow!(
+                    "failed to disassemble linked sBPF program: {}",
+                    messages.join("\n")
+                )
+            };
+            let program =
+                Program::from_bytes(&bytecode).map_err(disassembly_error)?;
+            let (asm, entrypoint) = program
+                .to_asm_with_entrypoint(Default::default())
+                .map_err(disassembly_error)?;
+            let asm = asm.into_strict().map_err(disassembly_error)?;
+            anyhow::ensure!(
+                entrypoint.is_some(),
+                "Invalid ELF entrypoint {:#x}",
+                program.elf_header.e_entry
+            );
+            fs::write(output, asm)?;
+            return Ok(());
+        }
+        OutputType::Object => emit_file(inputs, export_symbols)?,
+    }
+
+    let program = fs::read(&output)?;
+    let bytecode = link_sbpf(&program)?;
     let src_name =
         output.file_stem().and_then(|s| s.to_str()).unwrap_or("main");
 
